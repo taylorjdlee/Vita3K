@@ -236,6 +236,15 @@ struct KernelState {
     Ptr<SceProcessParam> process_param;
     // Keeps the pages with no memory away from the app's code block. Only PCSG00307 has it.
     bool no_code_extras = false;
+
+    // The clocks ScePower reads back, in MHz. An app starts with these, and its sets and its
+    // configuration modes change them.
+    struct PowerClocks {
+        std::atomic<int> arm = 333;
+        std::atomic<int> bus = 222;
+        std::atomic<int> gpu = 41;
+        std::atomic<int> xbar = 111;
+    } power_clocks;
     // The addresses libkernel registers, each one keeps the first address it gets
     std::array<Address, LIBKERNEL_ADDRESS_COUNT> libkernel_addresses{};
     Ptr<void> client_vtable = Ptr<void>(0);

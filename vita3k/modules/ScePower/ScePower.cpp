@@ -17,12 +17,16 @@
 
 #include <module/module.h>
 
+#include <kernel/state.h>
+
 #include <util/tracy.h>
 #include <util/types.h>
 
 #include <SDL3/SDL_power.h>
 
+#include <algorithm>
 #include <climits>
+#include <iterator>
 
 #define LOW_BATTERY_PERCENT 10
 
@@ -57,7 +61,7 @@ EXPORT(int, scePowerCancelRequest) {
 
 EXPORT(int, scePowerGetArmClockFrequency) {
     TRACY_FUNC(scePowerGetArmClockFrequency);
-    return 444;
+    return emuenv.kernel.power_clocks.arm;
 }
 
 EXPORT(int, scePowerGetBatteryChargingStatus) {
@@ -143,7 +147,7 @@ EXPORT(int, scePowerGetBatteryVolt) {
 
 EXPORT(int, scePowerGetBusClockFrequency) {
     TRACY_FUNC(scePowerGetBusClockFrequency);
-    return 222;
+    return emuenv.kernel.power_clocks.bus;
 }
 
 EXPORT(int, scePowerGetCaseTemp) {
@@ -153,12 +157,12 @@ EXPORT(int, scePowerGetCaseTemp) {
 
 EXPORT(int, scePowerGetGpuClockFrequency) {
     TRACY_FUNC(scePowerGetGpuClockFrequency);
-    return 222;
+    return emuenv.kernel.power_clocks.gpu;
 }
 
 EXPORT(int, scePowerGetGpuXbarClockFrequency) {
     TRACY_FUNC(scePowerGetGpuXbarClockFrequency);
-    return 166;
+    return emuenv.kernel.power_clocks.xbar;
 }
 
 EXPORT(int, scePowerGetUsingWireless) {
@@ -246,41 +250,52 @@ EXPORT(int, scePowerRequestSuspend) {
 
 EXPORT(int, scePowerSetArmClockFrequency, int freq) {
     TRACY_FUNC(scePowerSetArmClockFrequency, freq);
-    if (freq < 0) {
+    // From 1 to 444 MHz. The ARM never runs under 333 MHz for an app, and runs at the frequency
+    // set above it.
+    if (freq < 1 || freq > 444)
         return SCE_POWER_ERROR_INVALID_VALUE;
-    }
+    emuenv.kernel.power_clocks.arm = std::max(freq, 333);
     return 0;
 }
 
 EXPORT(int, scePowerSetBusClockFrequency, int freq) {
     TRACY_FUNC(scePowerSetBusClockFrequency, freq);
-    if (freq < 0) {
+    // From 1 to 222 MHz, and the bus stays at 222 MHz whatever is set
+    if (freq < 1 || freq > 222)
         return SCE_POWER_ERROR_INVALID_VALUE;
-    }
     return 0;
 }
 
 EXPORT(int, scePowerSetConfigurationMode, int mode) {
     TRACY_FUNC(scePowerSetConfigurationMode, mode);
+    // Every mode sets the ARM to 333 MHz. Mode 0x80 sets the GPU and the crossbar to 111 MHz, and
+    // modes 0x800 and 0x10880 set them to 166 MHz.
     if (mode != 0x80 && mode != 0x800 && mode != 0x10880) {
         return SCE_POWER_ERROR_INVALID_VALUE;
     }
+    auto &clocks = emuenv.kernel.power_clocks;
+    clocks.arm = 333;
+    clocks.gpu = mode == 0x80 ? 111 : 166;
+    clocks.xbar = mode == 0x80 ? 111 : 166;
     return 0;
 }
 
 EXPORT(int, scePowerSetGpuClockFrequency, int freq) {
     TRACY_FUNC(scePowerSetGpuClockFrequency, freq);
-    if (freq < 0) {
+    // From 1 to 222 MHz, rounded up to the next frequency the GPU runs at
+    if (freq < 1 || freq > 222)
         return SCE_POWER_ERROR_INVALID_VALUE;
-    }
+    static constexpr int steps[] = { 41, 55, 83, 111, 166, 222 };
+    emuenv.kernel.power_clocks.gpu = *std::find_if(std::begin(steps), std::end(steps), [freq](int step) { return step >= freq; });
     return 0;
 }
 
 EXPORT(int, scePowerSetGpuXbarClockFrequency, int freq) {
     TRACY_FUNC(scePowerSetGpuXbarClockFrequency, freq);
-    if (freq < 0) {
+    // From 1 to 166 MHz. The crossbar never runs under 111 MHz, and runs at the frequency set above it.
+    if (freq < 1 || freq > 166)
         return SCE_POWER_ERROR_INVALID_VALUE;
-    }
+    emuenv.kernel.power_clocks.xbar = std::max(freq, 111);
     return 0;
 }
 
