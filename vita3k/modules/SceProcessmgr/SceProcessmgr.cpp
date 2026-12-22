@@ -24,6 +24,9 @@
 #include <util/safe_time.h>
 
 #include <util/tracy.h>
+
+#include <algorithm>
+
 TRACY_MODULE_NAME(SceProcessmgr);
 
 template <>
@@ -149,10 +152,12 @@ EXPORT(SceUInt64, sceKernelGetProcessTimeWideCore) {
 
 EXPORT(int, sceKernelGetProcessTitleId, char *title_id, uint32_t len) {
     TRACY_FUNC(sceKernelGetProcessTitleId, title_id, len);
-    if (!title_id || len > 32 || len == 0)
+    // A length of 0 copies nothing. The terminator is copied when it fits, and the call returns the
+    // characters of the title id it copied.
+    if (!title_id || len > 32)
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
     strncpy(title_id, emuenv.io.title_id.c_str(), len);
-    return 0;
+    return static_cast<int>(std::min<size_t>(len, emuenv.io.title_id.size()));
 }
 
 // The process is looked up before the time is copied out, and pid 0 is the caller's process
