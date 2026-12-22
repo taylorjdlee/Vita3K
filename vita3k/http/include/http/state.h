@@ -148,7 +148,7 @@ enum SceHttpsFlags : unsigned int {
 };
 
 struct SceHttpUriElement {
-    SceBool opaque; // always false, http uses //
+    SceBool opaque; // no // after the scheme
     Ptr<char> scheme; // http/https
     Ptr<char> username;
     Ptr<char> password;

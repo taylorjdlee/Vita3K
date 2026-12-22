@@ -17,8 +17,9 @@
 
 #include <module/module.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstring>
-#include <filesystem>
 #include <http/state.h>
 
 #ifdef _WIN32 // windows moment
@@ -1411,44 +1412,262 @@ EXPORT(int, sceHttpUnsetEpoll) {
     return UNIMPLEMENTED();
 }
 
+// The URI helpers below work without sceHttpInit, as on a Vita.
+namespace uri {
+
+struct Parts {
+    bool opaque = false;
+    std::string scheme, username, password, hostname, path, query, fragment;
+    SceUShort16 port = 0;
+
+    // The pool sceHttpUriParse fills: each string and its terminator
+    SceSize pool_size() const {
+        return scheme.size() + username.size() + password.size() + hostname.size() + path.size() + query.size() + fragment.size() + 7;
+    }
+};
+
+static bool is_scheme_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || c == '+' || c == '-' || c == '.';
+}
+
+static bool is_host_char(char c) {
+    return std::isalnum(static_cast<unsigned char>(c)) || (c && std::strchr("-._~!$&'()*+,;=%", c));
+}
+
+static SceUShort16 default_port(const std::string &scheme) {
+    if (string_utils::toupper(scheme) == "HTTP")
+        return 80;
+    if (string_utils::toupper(scheme) == "HTTPS")
+        return 443;
+    return 0;
+}
+
+// A scheme is a letter and then letters, digits, '+', '-' and '.', up to a ':'. With a "//" after it the
+// URI has an authority, and without one it is opaque, but the user, host and port are read the same
+// way. The authority ends at '/', '?' or '#', the user and password come before its first '@' and are
+// split at their first ':', and the host is the characters a host can have, so anything after them
+// that isn't a port starts the path. A port has 1 to 5 digits and wraps at 16 bits, and with none the
+// scheme's port is used. The query starts at '?' and the fragment at '#', each keeping its character.
+static SceHttpErrorCode parse(const std::string &url, Parts &out) {
+    size_t pos = 0;
+    if (url.empty() || std::isalpha(static_cast<unsigned char>(url[0])) || url[0] == ':') {
+        size_t end = 0;
+        while (end < url.size() && is_scheme_char(url[end]))
+            end++;
+        if (end < url.size() && url[end] == ':') {
+            out.scheme = url.substr(0, end);
+            pos = end + 1;
+        }
+    }
+    out.opaque = url.compare(pos, 2, "//") != 0;
+    if (!out.opaque)
+        pos += 2;
+
+    const size_t authority_end = std::min(url.find_first_of("/?#", pos), url.size());
+    const size_t at = url.find('@', pos);
+    if (at < authority_end) {
+        const size_t colon = url.find(':', pos);
+        if (colon < at) {
+            out.username = url.substr(pos, colon - pos);
+            out.password = url.substr(colon + 1, at - colon - 1);
+        } else
+            out.username = url.substr(pos, at - pos);
+        pos = at + 1;
+    }
+    const size_t host_start = pos;
+    while (pos < url.size() && is_host_char(url[pos]))
+        pos++;
+    out.hostname = url.substr(host_start, pos - host_start);
+    out.port = default_port(out.scheme);
+    if (pos < url.size() && url[pos] == ':') {
+        const size_t port_end = std::min(url.find_first_of("/?#", pos + 1), url.size());
+        const std::string port = url.substr(pos + 1, port_end - pos - 1);
+        if (port.size() > 5 || !std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; }))
+            return SCE_HTTP_ERROR_INVALID_URL;
+        if (!port.empty())
+            out.port = static_cast<SceUShort16>(std::stoul(port));
+        pos = port_end;
+    }
+
+    const size_t query = std::min(url.find_first_of("?#", pos), url.size());
+    out.path = url.substr(pos, query - pos);
+    const size_t fragment = std::min(url.find('#', query), url.size());
+    out.query = url.substr(query, fragment - query);
+    out.fragment = url.substr(fragment);
+    return static_cast<SceHttpErrorCode>(0);
+}
+
+enum : SceUInt {
+    WITH_SCHEME = 0x01,
+    WITH_HOSTNAME = 0x02,
+    WITH_PORT = 0x04,
+    WITH_PATH = 0x08,
+    WITH_USERNAME = 0x10,
+    WITH_PASSWORD = 0x20,
+    WITH_QUERY = 0x40,
+    WITH_FRAGMENT = 0x80,
+};
+
+// "scheme:" when there is a scheme, "//" when the URI isn't opaque, the user and ":password" with an
+// '@' after them when there is either, the host, and ":port" when the port isn't 0 or the scheme's.
+// The path, query and fragment are written as they are.
+static std::string build(const Parts &parts, SceUInt option) {
+    std::string out;
+    if ((option & WITH_SCHEME) && !parts.scheme.empty())
+        out += parts.scheme + ':';
+    if (!parts.opaque)
+        out += "//";
+    const bool user = (option & WITH_USERNAME) && !parts.username.empty();
+    const bool password = (option & WITH_PASSWORD) && !parts.password.empty();
+    if (user)
+        out += parts.username;
+    if (password)
+        out += ':' + parts.password;
+    if (user || password)
+        out += '@';
+    if (option & WITH_HOSTNAME)
+        out += parts.hostname;
+    if ((option & WITH_PORT) && parts.port != 0 && parts.port != default_port(parts.scheme))
+        out += ':' + std::to_string(parts.port);
+    if (option & WITH_PATH)
+        out += parts.path;
+    if (option & WITH_QUERY)
+        out += parts.query;
+    if (option & WITH_FRAGMENT)
+        out += parts.fragment;
+    return out;
+}
+
+static std::string read(const MemState &mem, Ptr<char> str) {
+    return str ? std::string(str.get(mem)) : std::string();
+}
+
+static const char HEX[] = "0123456789ABCDEF";
+
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+// Writes each piece that fits whole, then the terminator. When anything doesn't fit, what was
+// written stays, unterminated, and require isn't set.
+static SceInt write_pieces(char *out, SceSize *require, SceSize prepare, const std::vector<std::string> &pieces) {
+    SceSize need = 1;
+    for (const auto &piece : pieces)
+        need += piece.size();
+    if (!out) {
+        if (require)
+            *require = need;
+        return 0;
+    }
+    SceSize pos = 0;
+    for (const auto &piece : pieces) {
+        if (pos + piece.size() > prepare)
+            return SCE_HTTP_ERROR_OUT_OF_MEMORY;
+        memcpy(out + pos, piece.data(), piece.size());
+        pos += piece.size();
+    }
+    if (pos >= prepare)
+        return SCE_HTTP_ERROR_OUT_OF_MEMORY;
+    out[pos] = 0;
+    if (require)
+        *require = need;
+    return 0;
+}
+
+} // namespace uri
+
 EXPORT(SceInt, sceHttpUriBuild, char *out, SceSize *require, SceSize prepare, const SceHttpUriElement *srcElement, SceUInt option) {
     TRACY_FUNC(sceHttpUriBuild, out, require, prepare, srcElement, option);
-    if (!emuenv.http.inited)
-        return RET_ERROR(SCE_HTTP_ERROR_BEFORE_INIT);
-
-    if (!out || !srcElement)
+    if (!srcElement)
         return RET_ERROR(SCE_HTTP_ERROR_INVALID_VALUE);
 
-    // TODO: need example from game
+    uri::Parts parts;
+    parts.opaque = srcElement->opaque;
+    parts.scheme = uri::read(emuenv.mem, srcElement->scheme);
+    parts.username = uri::read(emuenv.mem, srcElement->username);
+    parts.password = uri::read(emuenv.mem, srcElement->password);
+    parts.hostname = uri::read(emuenv.mem, srcElement->hostname);
+    parts.path = uri::read(emuenv.mem, srcElement->path);
+    parts.query = uri::read(emuenv.mem, srcElement->query);
+    parts.fragment = uri::read(emuenv.mem, srcElement->fragment);
+    parts.port = srcElement->port;
+    const std::string uri = uri::build(parts, option);
 
-    return UNIMPLEMENTED();
+    // The size counts the ':' of an empty scheme, which isn't written. Nothing is written when the URI
+    // doesn't fit.
+    const SceSize need = uri.size() + 1 + ((option & uri::WITH_SCHEME) && srcElement->scheme && parts.scheme.empty());
+    if (require)
+        *require = need;
+    if (!out)
+        return 0;
+    if (prepare < need)
+        return RET_ERROR(SCE_HTTP_ERROR_OUT_OF_MEMORY);
+    memcpy(out, uri.c_str(), uri.size() + 1);
+    return 0;
 }
 
 EXPORT(SceInt, sceHttpUriEscape, char *out, SceSize *require, SceSize prepare, const char *in) {
     TRACY_FUNC(sceHttpUriEscape, out, require, prepare, in);
-    if (!emuenv.http.inited)
-        return RET_ERROR(SCE_HTTP_ERROR_BEFORE_INIT);
-
-    if (!out || !in)
+    if ((!out && !require) || !in)
         return RET_ERROR(SCE_HTTP_ERROR_INVALID_VALUE);
 
-    return UNIMPLEMENTED();
+    // Letters, digits, '-', '.', '_' and '~' stay, and every other byte is %XX
+    std::vector<std::string> pieces;
+    for (const char *c = in; *c; c++) {
+        const auto byte = static_cast<unsigned char>(*c);
+        if (std::isalnum(byte) || byte == '-' || byte == '.' || byte == '_' || byte == '~')
+            pieces.emplace_back(1, *c);
+        else
+            pieces.push_back({ '%', uri::HEX[byte >> 4], uri::HEX[byte & 0xF] });
+    }
+    const SceInt ret = uri::write_pieces(out, require, prepare, pieces);
+    return ret < 0 ? RET_ERROR(ret) : ret;
 }
 
 EXPORT(SceInt, sceHttpUriMerge, char *mergedUrl, const char *url, const char *relativeUrl, SceSize *require, SceSize prepare, SceUInt option) {
     TRACY_FUNC(sceHttpUriMerge, mergedUrl, url, relativeUrl, require, prepare, option);
-    if (!emuenv.http.inited)
-        return RET_ERROR(SCE_HTTP_ERROR_BEFORE_INIT);
-
-    if (!mergedUrl || !relativeUrl)
+    if ((!mergedUrl && !require) || !relativeUrl || option != 0)
         return RET_ERROR(SCE_HTTP_ERROR_INVALID_VALUE);
-
     if (!url)
         return RET_ERROR(SCE_HTTP_ERROR_INVALID_URL);
 
-    // TODO: need example from game
+    uri::Parts base;
+    if (const auto ret = uri::parse(url, base))
+        return RET_ERROR(ret);
+    uri::Parts relative;
+    if (const auto ret = uri::parse(relativeUrl, relative))
+        return RET_ERROR(ret);
 
-    return UNIMPLEMENTED();
+    // The size asked for is an estimate, twice both URLs and the base's parts
+    const SceSize estimate = 2 * (strlen(url) + strlen(relativeUrl)) + base.pool_size() + 2;
+    if (require)
+        *require = estimate;
+    if (!mergedUrl)
+        return 0;
+    if (prepare < estimate)
+        return RET_ERROR(SCE_HTTP_ERROR_OUT_OF_MEMORY);
+
+    // A relative URL with an authority replaces the base. Any other goes after the base's directory,
+    // or after its host when it starts with '/', as it is, with no dot segments removed.
+    std::string merged;
+    if (!relative.opaque) {
+        merged = relativeUrl;
+        if (require)
+            *require = merged.size() + 1;
+    } else {
+        const size_t slash = base.path.rfind('/');
+        const std::string directory = slash == std::string::npos ? "/" : base.path.substr(0, slash + 1);
+        base.path = relativeUrl[0] == '/' ? std::string(relativeUrl) : directory + relativeUrl;
+        merged = uri::build(base, uri::WITH_SCHEME | uri::WITH_HOSTNAME | uri::WITH_PORT | uri::WITH_PATH | uri::WITH_USERNAME | uri::WITH_PASSWORD);
+    }
+    memcpy(mergedUrl, merged.c_str(), merged.size() + 1);
+    return 0;
 }
 
 EXPORT(SceInt, sceHttpUriParse, SceHttpUriElement *out, const char *srcUrl, Ptr<void> pool, SceSize *require, SceSize prepare) {
@@ -1458,57 +1677,42 @@ EXPORT(SceInt, sceHttpUriParse, SceHttpUriElement *out, const char *srcUrl, Ptr<
         return RET_ERROR(SCE_HTTP_ERROR_INVALID_URL);
 
     if ((!pool || !out) && !require) {
-        return SCE_HTTP_ERROR_INVALID_VALUE;
+        return RET_ERROR(SCE_HTTP_ERROR_INVALID_VALUE);
     }
 
-    net_utils::parsedUrl parsed;
-    auto parseRet = net_utils::parse_url(srcUrl, parsed);
-    if (parseRet != 0) {
-        switch (parseRet) {
-        case SCE_HTTP_ERROR_UNKNOWN_SCHEME: {
-            LOG_WARN("SCHEME IS: {}", parsed.scheme);
-            return RET_ERROR(SCE_HTTP_ERROR_UNKNOWN_SCHEME);
-        }
-        case SCE_HTTP_ERROR_OUT_OF_SIZE: return RET_ERROR(SCE_HTTP_ERROR_OUT_OF_SIZE);
-        default:
-            LOG_WARN("Returning missing case of parse_url {}", static_cast<int>(parseRet));
-            assert(false);
-            return parseRet;
-        }
+    uri::Parts parts;
+    if (const auto ret = uri::parse(srcUrl, parts))
+        return RET_ERROR(ret);
+
+    // Without an element and a pool only the size is given. A pool too small for the parts fails
+    // without setting the size.
+    const SceSize pool_size = parts.pool_size();
+    if (!pool || !out) {
+        *require = pool_size;
+        return 0;
     }
-
-    if (parsed.invalid)
-        return RET_ERROR(SCE_HTTP_ERROR_INVALID_URL);
-
-    if (parsed.port.empty())
-        parsed.port = "0"; // Threat 0 as invalid, even if it isn't
-
-    const SceSize internal_require = parsed.scheme.size() + parsed.username.size() + parsed.password.size() + parsed.hostname.size() + parsed.path.size() + parsed.query.size() + parsed.fragment.size() + 7;
-    if (require) {
-        *require = internal_require;
-    }
-    if (prepare < internal_require)
+    if (prepare < pool_size)
         return RET_ERROR(SCE_HTTP_ERROR_OUT_OF_MEMORY);
+    if (require)
+        *require = pool_size;
 
-    if (pool && out) {
-        memset(out, 0, sizeof(*out));
-        auto pool_ptr = pool.address();
-        const auto set_str_value = [&](Ptr<char> &field, const std::string &value) {
-            field = Ptr<char>(pool_ptr);
-            strcpy(field.get(emuenv.mem), value.c_str());
-            pool_ptr += value.size() + 1;
-        };
-        out->opaque = false;
-        set_str_value(out->scheme, parsed.scheme);
-        set_str_value(out->username, parsed.username);
-        set_str_value(out->password, parsed.password);
-        set_str_value(out->hostname, parsed.hostname);
-        set_str_value(out->path, parsed.path);
-        set_str_value(out->query, parsed.query);
-        set_str_value(out->fragment, parsed.fragment);
-        SceUShort16 port = string_utils::stoi_def(parsed.port);
-        out->port = port;
-    }
+    // The strings go into the pool one after another
+    memset(out, 0, sizeof(*out));
+    auto pool_ptr = pool.address();
+    const auto set_str_value = [&](Ptr<char> &field, const std::string &value) {
+        field = Ptr<char>(pool_ptr);
+        memcpy(field.get(emuenv.mem), value.c_str(), value.size() + 1);
+        pool_ptr += value.size() + 1;
+    };
+    out->opaque = parts.opaque;
+    set_str_value(out->scheme, parts.scheme);
+    set_str_value(out->username, parts.username);
+    set_str_value(out->password, parts.password);
+    set_str_value(out->hostname, parts.hostname);
+    set_str_value(out->path, parts.path);
+    set_str_value(out->query, parts.query);
+    set_str_value(out->fragment, parts.fragment);
+    out->port = parts.port;
 
     return 0;
 }
@@ -1521,32 +1725,72 @@ EXPORT(SceInt, sceHttpUriSweepPath, char *dst, const char *src, SceSize srcSize)
     if (!dst || !src)
         return RET_ERROR(SCE_HTTP_ERROR_INVALID_VALUE);
 
-    auto srcStr = std::string(src);
-
-    unsigned int srcStrLen = srcSize - 1;
-    if (srcStr[0] == '/') {
-        auto lex = std::filesystem::path(src).lexically_normal();
-        const std::string lexStr = lex.string();
-        const char *realPath = lexStr.c_str();
-        strcpy(dst, realPath);
-    } else {
-        // Nicely copy the contents of src into dst
-        memcpy(dst, src, srcStrLen);
-        dst[srcSize - 1] = 0;
+    // srcSize - 1 bytes are read, even past a terminator. A relative path is copied as it is.
+    const SceSize limit = srcSize - 1;
+    if (src[0] != '/') {
+        memcpy(dst, src, limit);
+        dst[limit] = 0;
+        return 0;
     }
 
+    // An absolute path keeps its first '/' whatever the size. A "./" after a '/' is dropped, and a
+    // "../" after a '/' drops the segment before it. They are looked for at each '.' before the limit,
+    // even when the rest of them is past it, and only before a terminator. A "." or ".." at the end
+    // stays. The bytes dropped are zeroed.
+    SceSize len = 1;
+    SceSize written = 1;
+    dst[0] = '/';
+    SceSize i = 1;
+    bool ended = false;
+    while (i < limit) {
+        const char c = src[i];
+        dst[len++] = c;
+        written = std::max(written, len);
+        ended |= c == 0;
+        if (c == '.' && !ended && dst[len - 2] == '/') {
+            if (src[i + 1] == '/') {
+                len--;
+                i += 2;
+                continue;
+            }
+            if (src[i + 1] == '.' && src[i + 2] == '/') {
+                len--;
+                if (len > 1) {
+                    len--;
+                    while (len > 1 && dst[len - 1] != '/')
+                        len--;
+                }
+                i += 3;
+                continue;
+            }
+        }
+        i++;
+    }
+    memset(dst + len, 0, std::max<SceSize>(written - len, 1));
     return 0;
 }
 
 EXPORT(int, sceHttpUriUnescape, char *out, SceSize *require, SceSize prepare, const char *in) {
     TRACY_FUNC(sceHttpUriUnescape, out, require, prepare, in);
-    if (!emuenv.http.inited)
-        return RET_ERROR(SCE_HTTP_ERROR_BEFORE_INIT);
-
-    if (!out || !in)
+    if ((!out && !require) || !in)
         return RET_ERROR(SCE_HTTP_ERROR_INVALID_VALUE);
 
-    return UNIMPLEMENTED();
+    // Every '%' needs two hex digits after it, and '+' stays
+    std::vector<std::string> pieces;
+    for (const char *c = in; *c; c++) {
+        if (*c != '%') {
+            pieces.emplace_back(1, *c);
+            continue;
+        }
+        const int high = uri::hex_digit(c[1]);
+        const int low = high < 0 ? -1 : uri::hex_digit(c[2]);
+        if (low < 0)
+            return RET_ERROR(SCE_HTTP_ERROR_INVALID_URL);
+        pieces.emplace_back(1, static_cast<char>(high << 4 | low));
+        c += 2;
+    }
+    const SceInt ret = uri::write_pieces(out, require, prepare, pieces);
+    return ret < 0 ? RET_ERROR(ret) : ret;
 }
 
 EXPORT(int, sceHttpWaitRequest) {
