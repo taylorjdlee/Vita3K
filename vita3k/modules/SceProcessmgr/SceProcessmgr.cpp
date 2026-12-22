@@ -215,55 +215,94 @@ EXPORT(int, sceKernelLibcGettimeofday, VitaTimeval *timeAddr, VitaTimezone *tzAd
     return 0;
 }
 
-EXPORT(Ptr<VitaTM>, sceKernelLibcGmtime_r, const VitaTime *time, Ptr<VitaTM> date) {
-    TRACY_FUNC(sceKernelLibcGmtime_r, time, date);
-    const time_t plat_time = *time;
-
-    auto dateIn = date.get(emuenv.mem);
-
-    tm host_tm = {};
-    SAFE_GMTIME(&plat_time, &host_tm);
-    memcpy(dateIn, &host_tm, sizeof(VitaTM));
-
-    return date;
+// The days from 1970-01-01 to a day of the proleptic Gregorian calendar, whose month is 1 to 12
+static int64_t days_from_civil(int64_t year, int month, int day) {
+    year -= month <= 2;
+    const int64_t era = (year >= 0 ? year : year - 399) / 400;
+    const int64_t year_of_era = year - era * 400;
+    const int64_t day_of_year = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+    const int64_t day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    return era * 146097 + day_of_era - 719468;
 }
 
-EXPORT(Ptr<VitaTM>, sceKernelLibcLocaltime_r, const VitaTime *time, Ptr<VitaTM> date) {
-    TRACY_FUNC(sceKernelLibcLocaltime_r, time, date);
-    const time_t plat_time = *time;
-    auto dateIn = date.get(emuenv.mem);
+// The libc time calls of the Vita keep the full year in tm_year, 1970 and not 70, and count the time
+// in UTC on the proleptic Gregorian calendar
+static void time_to_tm(int64_t time, VitaTM &tm) {
+    int64_t days = time / 86400;
+    int64_t secs = time % 86400;
+    if (secs < 0) {
+        secs += 86400;
+        days--;
+    }
+    tm.tm_sec = static_cast<int>(secs % 60);
+    tm.tm_min = static_cast<int>(secs / 60 % 60);
+    tm.tm_hour = static_cast<int>(secs / 3600);
+    tm.tm_wday = static_cast<int>(((days + 4) % 7 + 7) % 7);
 
+    const int64_t z = days + 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const int64_t day_of_era = z - era * 146097;
+    const int64_t year_of_era = (day_of_era - day_of_era / 1460 + day_of_era / 36524 - day_of_era / 146096) / 365;
+    const int64_t day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    const int64_t mp = (5 * day_of_year + 2) / 153;
+    const int month = static_cast<int>(mp < 10 ? mp + 3 : mp - 9);
+    const int64_t year = year_of_era + era * 400 + (month <= 2);
+    tm.tm_mday = static_cast<int>(day_of_year - (153 * mp + 2) / 5 + 1);
+    tm.tm_mon = month - 1;
+    tm.tm_year = static_cast<int>(year);
+    tm.tm_yday = static_cast<int>(days - days_from_civil(year, 1, 1));
+    tm.tm_isdst = 0;
+}
+
+// Returns 0, and does nothing with a NULL time or tm
+EXPORT(int, sceKernelLibcGmtime_r, const VitaTime *time, VitaTM *date) {
+    TRACY_FUNC(sceKernelLibcGmtime_r, time, date);
+    if (time && date)
+        time_to_tm(*time, *date);
+    return 0;
+}
+
+// Returns 0, and does nothing with a NULL time or tm. The time zone is the host's.
+EXPORT(int, sceKernelLibcLocaltime_r, const VitaTime *time, VitaTM *date) {
+    TRACY_FUNC(sceKernelLibcLocaltime_r, time, date);
+    if (!time || !date)
+        return 0;
+    const time_t plat_time = *time;
     tm host_tm = {};
     SAFE_LOCALTIME(&plat_time, &host_tm);
-    memcpy(dateIn, &host_tm, sizeof(VitaTM));
-
-    return date;
+    date->tm_sec = host_tm.tm_sec;
+    date->tm_min = host_tm.tm_min;
+    date->tm_hour = host_tm.tm_hour;
+    date->tm_mday = host_tm.tm_mday;
+    date->tm_mon = host_tm.tm_mon;
+    date->tm_year = host_tm.tm_year + 1900;
+    date->tm_wday = host_tm.tm_wday;
+    date->tm_yday = host_tm.tm_yday;
+    date->tm_isdst = host_tm.tm_isdst;
+    return 0;
 }
 
+// Takes the date as UTC, with the full year in tm_year, and fields out of their range carried into
+// the others. It ignores tm_isdst, writes the date back normalized with the weekday and the day of
+// the year, and the low 32 bits of the time. The 8 bytes param_3 points to it fills with zeros.
 EXPORT(int, sceKernelLibcMktime, VitaTM *date, VitaTime *time, uint64_t *param_3) {
     TRACY_FUNC(sceKernelLibcMktime, date, time);
-    // param_3 - result, 8 bytes, unused
     if (!date) {
         return RET_ERROR(SCE_KERNEL_ERROR_INVALID_ARGUMENT);
     }
-    bool year_1900 = false;
-    if (date->tm_year >= 1900) {
-        date->tm_year -= 1900;
-        year_1900 = true;
+    int64_t year = date->tm_year + static_cast<int64_t>(date->tm_mon / 12);
+    int month = date->tm_mon % 12;
+    if (month < 0) {
+        month += 12;
+        year--;
     }
-    tm host_tm = {};
-    // Copy the input date to host_tm and use that on mktime instead of the input directly
-    // to avoid stack corruption on systems where tm size is different
-    memcpy(&host_tm, date, sizeof(VitaTM));
-    auto time_local = mktime(&host_tm);
-    memcpy(date, &host_tm, sizeof(VitaTM));
-    if (year_1900) {
-        date->tm_year += 1900;
-    }
+    const int64_t days = days_from_civil(year, month + 1, 1) + date->tm_mday - 1;
+    const int64_t result = days * 86400 + date->tm_hour * int64_t(3600) + date->tm_min * int64_t(60) + date->tm_sec;
+    time_to_tm(result, *date);
     if (time)
-        *time = static_cast<VitaTime>(time_local);
+        *time = static_cast<VitaTime>(result);
     if (param_3)
-        *param_3 = time_local;
+        *param_3 = 0;
     return 0;
 }
 
