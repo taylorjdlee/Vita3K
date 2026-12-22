@@ -153,7 +153,7 @@ static void put_output(char character, void *buffer, size_t, size_t) {
 static int print_to_descriptor(EmuEnvState &emuenv, SceUID thread_id, const char *export_name, SceUID fd, const char *fmt, module::vargs &args) {
     const ThreadStateRef thread = emuenv.kernel.get_thread(thread_id);
     DescriptorOutput output{ emuenv.io, fd, export_name, 0, {} };
-    const int result = utils::_vsnprintf(put_output, reinterpret_cast<char *>(&output), SIZE_MAX, fmt, *thread->cpu, emuenv.mem, args);
+    const int result = utils::_vsnprintf(put_output, reinterpret_cast<char *>(&output), SIZE_MAX, fmt, *thread->cpu, emuenv.mem, args, utils::FormatStyle::clib);
     // The last buffered character is the NUL
     if (output.count > 1)
         write_output(output, output.count - 1);
@@ -395,7 +395,7 @@ EXPORT(int, sceClibPrintf, const char *fmt, module::vargs args) {
         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
     }
 
-    const int result = utils::snprintf(buffer.data(), buffer.size(), fmt, *(thread->cpu), emuenv.mem, args);
+    const int result = utils::snprintf(buffer.data(), buffer.size(), fmt, *(thread->cpu), emuenv.mem, args, utils::FormatStyle::clib);
 
     if (!result) {
         return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
@@ -414,7 +414,7 @@ EXPORT(int, sceClibSnprintf, char *dst, SceSize dst_max_size, const char *fmt, m
         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
     }
 
-    const int result = utils::snprintf(dst, dst_max_size, fmt, *(thread->cpu), emuenv.mem, args);
+    const int result = utils::snprintf(dst, dst_max_size, fmt, *(thread->cpu), emuenv.mem, args, utils::FormatStyle::clib);
 
     // An empty result is no error, the Vita returns its length of 0
     if (result < 0) {
@@ -568,7 +568,7 @@ EXPORT(int, sceClibVprintf, const char *fmt, module::vargs args) {
     }
     constexpr int dst_max_size = 1024;
     char dst[dst_max_size];
-    int result = utils::snprintf(dst, dst_max_size, fmt, *(thread->cpu), emuenv.mem, args);
+    int result = utils::snprintf(dst, dst_max_size, fmt, *(thread->cpu), emuenv.mem, args, utils::FormatStyle::clib);
     if (!result) {
         return SCE_KERNEL_ERROR_INVALID_ARGUMENT;
     }
@@ -588,7 +588,7 @@ EXPORT(int, sceClibVsnprintf, char *dst, SceSize dst_max_size, const char *fmt, 
         return SCE_KERNEL_ERROR_UNKNOWN_THREAD_ID;
     }
 
-    const int result = utils::snprintf(dst, dst_max_size, fmt, *(thread->cpu), emuenv.mem, args);
+    const int result = utils::snprintf(dst, dst_max_size, fmt, *(thread->cpu), emuenv.mem, args, utils::FormatStyle::clib);
 
     // Same as sceClibSnprintf: an empty result is no error, return the length
     if (result < 0) {
