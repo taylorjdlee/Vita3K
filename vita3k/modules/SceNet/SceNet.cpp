@@ -24,6 +24,7 @@
 #include <util/lock_and_find.h>
 #include <util/net_utils.h>
 
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -291,8 +292,20 @@ EXPORT(int, sceNetEtherStrton, const char *str, SceNetEtherAddr *n) {
     if (!str || !n)
         RET_NET_ERRNO(SCE_NET_ERROR_EINVAL);
 
-    sscanf(str, "%02hhx:%02hhx:%02hhx:%02hhx:%02hhx:%02hhx",
-        &n->data[0], &n->data[1], &n->data[2], &n->data[3], &n->data[4], &n->data[5]);
+    // The Vita reads two hex digits at the start of every 3 characters, whatever separates them, and
+    // checks none of them: a letter past f counts as 16 and up. It reads past the end of a shorter
+    // string, where this stops and leaves the rest of the address as it was.
+    const auto digit = [](char c) {
+        return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10;
+    };
+    for (int i = 0; i < 6; i++) {
+        const char *const pair = str + i * 3;
+        if (i > 0 && !pair[-1])
+            break;
+        if (!pair[0] || !pair[1])
+            break;
+        n->data[i] = static_cast<uint8_t>((digit(pair[0]) << 4) + digit(pair[1]));
+    }
 
     return 0;
 }
@@ -413,34 +426,53 @@ EXPORT(SceUInt16, sceNetHtons, SceUInt16 n) {
     return htons(n);
 }
 
+// Writes an IPv4 address in dotted decimal. The Vita supports no other family, and fails with
+// ENOSPC when the text and its terminator don't fit in size.
 EXPORT(Ptr<const char>, sceNetInetNtop, int af, const void *src, Ptr<char> dst, unsigned int size) {
     TRACY_FUNC(sceNetInetNtop, af, src, dst, size);
-    char *dst_ptr = dst.get(emuenv.mem);
-#ifdef _WIN32
-    const char *res = InetNtop(af, src, dst_ptr, size);
-#else
-    const char *res = inet_ntop(af, src, dst_ptr, size);
-#endif
-    if (res == nullptr) {
+    if (af != SCE_NET_AF_INET) {
         ret_net_errno(emuenv, thread_id, SCE_NET_ERROR_EAFNOSUPPORT);
         return Ptr<char>();
     }
+    const auto *const bytes = static_cast<const uint8_t *>(src);
+    char text[16];
+    const int length = snprintf(text, sizeof(text), "%u.%u.%u.%u", bytes[0], bytes[1], bytes[2], bytes[3]);
+    if (static_cast<unsigned int>(length) >= size) {
+        ret_net_errno(emuenv, thread_id, SCE_NET_ERROR_ENOSPC);
+        return Ptr<char>();
+    }
+    memcpy(dst.get(emuenv.mem), text, length + 1);
     return dst;
 }
 
+// Reads an IPv4 address of four decimal parts of 0 to 255 with no leading zeros, which ends at the
+// end of the string or at any whitespace. It returns 1 for an address and 0 for anything else,
+// without touching errno, and the Vita supports no other family.
 EXPORT(int, sceNetInetPton, int af, const char *src, void *dst) {
     TRACY_FUNC(sceNetInetPton, af, src, dst);
 
     if (af != SCE_NET_AF_INET)
         RET_NET_ERRNO(SCE_NET_ERROR_EAFNOSUPPORT);
 
-#ifdef _WIN32
-    int res = InetPton(af, src, dst);
-#else
-    int res = inet_pton(af, src, dst);
-#endif
-
-    RET_NET_ERRNO(res == 0 ? SCE_NET_ERROR_EINVAL : PosixSocket::translate_return_value(res));
+    uint8_t bytes[4];
+    const char *c = src;
+    for (int part = 0; part < 4; part++) {
+        if (part > 0 && *c++ != '.')
+            return 0;
+        if (*c < '0' || *c > '9')
+            return 0;
+        int value = 0;
+        int digits = 0;
+        for (; *c >= '0' && *c <= '9'; c++, digits++)
+            value = value * 10 + (*c - '0');
+        if (digits > 3 || value > 255 || (digits > 1 && c[-digits] == '0'))
+            return 0;
+        bytes[part] = static_cast<uint8_t>(value);
+    }
+    if (*c && !std::isspace(static_cast<unsigned char>(*c)))
+        return 0;
+    memcpy(dst, bytes, sizeof(bytes));
+    return 1;
 }
 
 EXPORT(int, sceNetInit, SceNetInitParam *param) {
